@@ -50,6 +50,11 @@ DEFAULT_SOURCE_URL = (
 )
 DEFAULT_SAM2_CONFIG = "configs/sam2/sam2_hiera_t.yaml"
 
+# Use RAM-backed tmpfs for SAM2 frame I/O when available (Linux only).
+# Eliminates physical disk writes on every SAM2 call; falls back to the OS
+# default temp directory on macOS / Windows where /dev/shm does not exist.
+_SAM2_TMPFS_DIR: Optional[str] = "/dev/shm" if Path("/dev/shm").exists() else None
+
 
 @dataclass
 class Detection:
@@ -271,7 +276,9 @@ class Sam2VideoRefiner:
 
         infer_ctx = torch.inference_mode() if torch is not None else nullcontext()
         with infer_ctx:
-            with tempfile.TemporaryDirectory(prefix="sam2_frames_") as temp_dir:
+            # Write to RAM-backed tmpfs (/dev/shm on Linux) to avoid physical
+            # disk I/O on every SAM2 tracking call.
+            with tempfile.TemporaryDirectory(prefix="sam2_frames_", dir=_SAM2_TMPFS_DIR) as temp_dir:
                 for idx, frame in enumerate(self.history):
                     frame.save(Path(temp_dir) / f"{idx:05d}.jpg", format="JPEG", quality=85)
 
@@ -396,20 +403,38 @@ class StreamProcessor:
         self._latest_detections: List[Detection] = []
         self._stop_event = threading.Event()
 
+        # Condition used to wake MJPEG clients the instant a new annotated
+        # frame is ready, instead of having each client sleep-poll.
+        self._jpeg_condition = threading.Condition(threading.Lock())
+
     def start(self) -> None:
         threading.Thread(target=self._run_capture_loop, name="capture-loop", daemon=True).start()
         threading.Thread(target=self._run_inference_loop, name="inference-loop", daemon=True).start()
 
     def mjpeg_generator(self) -> Iterable[bytes]:
+        """Yields MJPEG boundary frames.  Blocks on a Condition until the
+        capture thread publishes a new frame — no busy-polling sleep needed.
+        """
+        last_seen: Optional[bytes] = None
         while not self._stop_event.is_set():
-            frame = self.get_latest_jpeg()
-            if frame is None:
-                time.sleep(0.02)
+            with self._jpeg_condition:
+                # Block until the capture thread signals a new frame, or
+                # until the 1-second timeout fires (safety net so we can
+                # check _stop_event and not hang forever on shutdown).
+                self._jpeg_condition.wait_for(
+                    lambda: self._latest_jpeg is not last_seen or self._stop_event.is_set(),
+                    timeout=1.0,
+                )
+                jpeg = self._latest_jpeg
+
+            if jpeg is None or jpeg is last_seen:
                 continue
-            yield b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + frame + b"\r\n"
+
+            last_seen = jpeg
+            yield b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + jpeg + b"\r\n"
 
     def get_latest_jpeg(self) -> Optional[bytes]:
-        with self._state_lock:
+        with self._jpeg_condition:
             return self._latest_jpeg
 
     def _run_inference_loop(self) -> None:
@@ -430,6 +455,11 @@ class StreamProcessor:
             last_inference_at = time.time()
             try:
                 detections = self.detector.predict(image_copy)
+
+                # Drop every detection that isn't the target class (e.g. backpacks,
+                # chairs, TVs) before passing to SAM2 or the drawing step.
+                detections = [d for d in detections if d.label == self.target_class]
+
                 if self.sam2_refiner is not None:
                     detections = self.sam2_refiner.refine(image_copy, detections)
                 with self._state_lock:
@@ -447,8 +477,14 @@ class StreamProcessor:
                 detections = list(self._latest_detections)
 
             annotated = draw_detections(image, detections, self.target_class)
-            with self._state_lock:
-                self._latest_jpeg = encode_jpeg(annotated, self.jpeg_quality)
+            jpeg_bytes = encode_jpeg(annotated, self.jpeg_quality)
+
+            # Publish new frame and wake all waiting MJPEG client threads.
+            # _latest_jpeg is owned by _jpeg_condition; _state_lock owns
+            # _latest_rgb and _latest_detections only.
+            with self._jpeg_condition:
+                self._latest_jpeg = jpeg_bytes
+                self._jpeg_condition.notify_all()
 
             if self.source_interval:
                 time.sleep(self.source_interval)
